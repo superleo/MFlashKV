@@ -1,0 +1,93 @@
+#pragma once
+#include "rdma.muh"
+
+namespace mflashkv::musa {
+namespace {
+__device__ void copy_page(uint8_t* dst, const uint8_t* src) {
+    if ((uintptr_t(dst) | uintptr_t(src)) % alignof(uint4) == 0) {
+        for (unsigned j = threadIdx.x; j < kBlockBytes / sizeof(uint4); j += kLanes)
+            reinterpret_cast<uint4*>(dst)[j] = reinterpret_cast<const uint4*>(src)[j];
+    } else {
+        for (unsigned j = threadIdx.x; j < kBlockBytes; j += kLanes)
+            dst[j] = src[j];
+    }
+}
+__device__ void local_doorbell(const mflashkv_region& db, uint32_t value) {
+    __threadfence_system();
+    *reinterpret_cast<volatile uint32_t*>(db.addr) = value;
+}
+__device__ void post_local(DeviceLink& d, const IoRequest* req, unsigned n) {
+    if (d.op == Operation::Write)
+        for (unsigned i = 0; i < n; ++i)
+            copy_page(reinterpret_cast<uint8_t*>(d.data.addr) + i * kBlockBytes, req[i].address);
+    auto* sq = reinterpret_cast<nvme::Command*>(d.sq.addr);
+    for (unsigned i = threadIdx.x; i < n; i += kLanes)
+        sq[nvme::ring_advance(d.tail, i, d.depth)] = d.local->cmd[i];
+    __threadfence_system();
+    __syncthreads();
+    if (leader()) {
+        d.tail = nvme::ring_advance(d.tail, n, d.depth);
+        local_doorbell(d.sqdb, d.tail);
+        ++d.statistics.sq_doorbells;
+    }
+    __syncthreads();
+}
+
+// Both policies copy only confirmed pages. The phase bit publishes the CQE;
+// the CID, not the CQ position, selects the payload and result.
+__device__ bool finish_local(DeviceLink& d, const IoRequest* req, IoStatus* out, bool& nvme_error) {
+    const auto* cq = reinterpret_cast<const volatile uint32_t*>(d.cq.addr);
+    const uint64_t start = clock64();
+    for (unsigned done = 0; done < d.count; ++done) {
+        if (leader()) {
+            const auto* entry = cq + d.head * 4;
+            sh.word = d.count;
+            while (clock64() - start < d.timeout_ticks) {
+                const uint32_t last = entry[3];
+                ++d.statistics.cq_reads;
+                if (((last >> 16) & 1u) != d.phase)
+                    continue;
+                __threadfence_system();
+                const uint32_t sq = entry[2];
+                const unsigned i = nvme::cid_slot(uint16_t(last), d.base);
+                if ((sq >> 16) != d.qid || uint16_t(sq) >= d.depth || i >= d.count ||
+                    out[i].code != IoCode::Pending)
+                    break;
+                sh.word = i;
+                sh.extra = last >> 17;
+                if (++d.head == d.depth) {
+                    d.head = 0;
+                    d.phase ^= 1;
+                }
+                break;
+            }
+        }
+        __syncthreads();
+        const unsigned i = sh.word;
+        if (i == d.count)
+            return false;
+        if (sh.extra) {
+            nvme_error = true;
+            if (leader())
+                out[i] = {IoCode::NvmeError, uint8_t((sh.extra >> 8) & 7), uint8_t(sh.extra)};
+        } else {
+            if (d.op == Operation::Read) {
+                copy_page(req[i].address, reinterpret_cast<const uint8_t*>(d.data.addr) + i * kBlockBytes);
+                __syncthreads();
+                if (leader())
+                    ++d.statistics.data_reads;
+            }
+            if (leader())
+                out[i] = {IoCode::Success};
+        }
+        __syncthreads();
+    }
+    if (leader()) {
+        local_doorbell(d.cqdb, d.head);
+        ++d.statistics.cq_doorbells;
+    }
+    __syncthreads();
+    return true;
+}
+} // namespace
+} // namespace mflashkv::musa

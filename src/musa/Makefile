@@ -10,7 +10,7 @@ BUILD ?= $(ROOT)/build/musa/$(ARCH)/d$(DEPTH)
 override CPPFLAGS += -I$(ROOT)/include -I$(MUSA)/include -DMFLASHKV_IO_DEPTH=$(DEPTH)
 CXXFLAGS += -std=c++17 -O2 -Wall -Wextra -fPIC -MMD -MP
 MUSA_LIBS := -L$(MUSA)/lib -Wl,-rpath,$(MUSA)/lib -lmusart -lmusa -libverbs -lmlx5
-OBJECTS := $(addprefix $(BUILD)/,host.o batch_kernels.o)
+OBJECTS := $(addprefix $(BUILD)/,host.o batch_kernels.o direct.o)
 EXAMPLES := $(addprefix $(BUILD)/,read write)
 
 .PHONY: all

@@ -23,6 +23,7 @@ static_assert(valid_queue_depth(kQueueDepth), "DEPTH must be 256, 512, 1024 or 2
 
 enum class ReadPolicy : uint32_t { Fused, Pipelined };
 enum class LinkLifecycle : uint32_t { Empty, Prepared, Ready, Closing, RecoveryRequired };
+enum class LinkTransport : uint32_t { None, RoCE, Local };
 struct LinkStatistics {
     uint64_t nvme_submitted = 0, cq_reads = 0, data_reads = 0;
     uint64_t sq_doorbells = 0, cq_doorbells = 0, rdma_ops = 0, batches = 0, failures = 0;
@@ -85,6 +86,9 @@ struct DeviceLink : IoLinkDevice {
     ReadPolicy policy;
     LinkStateDevice state{};
     LinkStatistics statistics{};
+    LinkTransport transport = LinkTransport::RoCE;
+    uint64_t timeout_ticks = 0;
+    bool read_only = false;
 };
 
 struct LinkLocal {
@@ -100,7 +104,7 @@ struct LinkRemote {
     RemoteNvme nvme{};
     RemoteMemory memory{};
 };
-// Inspectable host descriptor. The context owns the underlying resources.
+// The context owns RoCE resources; local links own their controller mappings.
 struct IoLink {
     IoContext* context = nullptr;
     uint64_t link_id = 0;
@@ -108,6 +112,7 @@ struct IoLink {
     LinkRemote remote{};
     DeviceLink* device = nullptr;
     detail::LinkResources* resources = nullptr;
+    LinkTransport transport = LinkTransport::None;
     IoLink() = default;
     IoLink(const IoLink&) = delete;
     IoLink& operator=(const IoLink&) = delete;

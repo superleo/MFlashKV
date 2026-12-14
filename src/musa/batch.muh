@@ -1,6 +1,6 @@
 #pragma once
 #include "pending_reads.hpp"
-#include "rdma.muh"
+#include "local.muh"
 
 namespace mflashkv::musa {
 using namespace detail;
@@ -9,15 +9,16 @@ __device__ bool pages(DeviceLink& d, bool write, const IoRequest* req, uint32_t 
     return enqueue(d, write, d.data.addr + uint64_t(first) * kBlockBytes, d.data.rkey, flags, n, kBlockBytes,
                     req + first);
 }
-// All lanes. Returns false only for a request outside the link's block range.
+// All lanes. Reject invalid requests before publishing any part of the wave.
 __device__ bool issue_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, unsigned remaining) {
     const uint32_t lane = threadIdx.x;
     const unsigned n = nvme::wave_size(remaining, d.depth);
     if (leader())
-        sh.word = 0;
+        sh.word = d.read_only && d.op == Operation::Write;
     __syncthreads();
     for (unsigned i = lane; i < n; i += kLanes)
-        if (req[i].block_id >= d.blocks)
+        if (req[i].block_id >= d.blocks ||
+            (d.transport == LinkTransport::Local && (!req[i].address || req[i].lkey)))
             sh.word = 1;
     __syncthreads();
     if (sh.word)
@@ -41,6 +42,10 @@ __device__ bool issue_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, u
         d.count = n;
         d.statistics.batches++;
         d.statistics.nvme_submitted += n;
+    }
+    if (d.transport == LinkTransport::Local) {
+        post_local(d, req, n);
+        return true;
     }
     if (d.op == Operation::Write)
         // Coalesce consecutive pages with one key; scattered pages become one multi-SGE WQE.
@@ -80,6 +85,8 @@ __device__ bool issue_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, u
 // s.seen[slot] bits: 1 a successful CQE arrived, 2 its speculative fetch completed with the snapshot.
 __device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, PendingReads& pending,
                             bool& nvme_error, bool final) {
+    if (d.transport == LinkTransport::Local)
+        return finish_local(d, req, out, nvme_error);
     auto& s = *d.local;
     const bool read = d.op == Operation::Read, fused = d.policy == ReadPolicy::Fused && read;
     bool progress = true;

@@ -350,6 +350,7 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink* link, mflashkv_endp
                                    IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC));
         l->lifecycle = LinkLifecycle::Prepared;
         link->context = c;
+        link->transport = LinkTransport::RoCE;
         link->resources = l;
         link->link_id = d.link_id;
         link->local = {l->local, l->mr};
@@ -394,6 +395,10 @@ int activate_link(IoLink* link) {
 int query_link_state(const IoLink* link, LinkLifecycle* out) {
     if (!link || !out)
         return -EINVAL;
+    if (link->transport == LinkTransport::Local && link->resources) {
+        *out = link->resources->lifecycle;
+        return 0;
+    }
     if (!link->context && !link->resources) {
         *out = LinkLifecycle::Empty;
         return 0;
@@ -442,6 +447,8 @@ static int release_link(LinkResources* l) {
 int close_link(IoLink* link) {
     if (!link)
         return -EINVAL;
+    if (link->transport == LinkTransport::Local)
+        return link->resources && link->resources->controller ? close_local_link(link) : -EINVAL;
     if (!link->context && !link->resources)
         return 0;
     if (!link->context || !known(link->context->links, link->resources))
@@ -460,6 +467,7 @@ int close_link(IoLink* link) {
     link->local = {};
     link->remote = {};
     link->link_id = 0;
+    link->transport = LinkTransport::None;
     return 0;
 }
 int close_context(IoContext** holder) {

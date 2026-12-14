@@ -12,6 +12,7 @@ struct Mapping {
     bool mmio{};
     Mapping* next{};
 };
+struct LocalController;
 struct LinkResources {
     IoContext* ctx{};
     LinkResources* next{};
@@ -28,7 +29,9 @@ struct LinkResources {
     bool isolated{}, connected{};
     uint32_t peer_qpn{};
     ibv_gid peer_gid{};
+    LocalController* controller{};
 };
+int close_local_link(IoLink*);
 struct BufferResources {
     BufferResources* next{};
     ibv_mr* mr{};

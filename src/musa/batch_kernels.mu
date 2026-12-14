@@ -66,7 +66,7 @@ __global__ void finish(const IoBatch* batches, ReadPolicy policy) {
                 fail(d);
                 if (leader())
                     fail_pending(b.results + first, d.count);
-            } else {
+            } else if (d.transport == LinkTransport::RoCE) {
                 // Validation rejected the next wave before posting anything.
                 // Retire the preceding wave's unsignaled ACK and page reads.
                 const bool ok = enqueue_one(d, false, d.cq, 0, &d.local->scratch, d.key, 4, 0x80) && flush(d);
