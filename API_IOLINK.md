@@ -102,9 +102,21 @@ Graph capture is not exercised by the examples. Stop submissions before calling 
 
 ## MUSA
 
+### RoCE
+
 `mflashkv::musa` follows the CUDA RoCE setup and cleanup sequence on `musaStream_t`. The caller supplies `IoLink` and `IoBuffer` descriptors and owns the payload memory. The context tracks queue pairs and registrations, including partial setup. Use `link.device` in each device-resident batch and `buffer.view` for the payload address and key.
 
 `LinkOptions::max_polls` bounds NIC completion polls per wave. `query_link_state` reports the host lifecycle. After stream synchronization, check `link.device->state.fault` separately: a later transport fault can stop the link without invalidating confirmed reads. Stop submissions and retire graphs before `close_context`; free payload memory only after cleanup succeeds.
+
+### Local NVMe
+
+Rebuild callers for the new link layout. Use `musa::open_local_link(options, &link)` for a [dedicated offline SSD](README.md#musa-direct-nvme). `LocalLinkOptions::index` identifies the allowlisted PCI SBDF, `qid` must match the driver's first queue, and `ticks_per_us` converts the polling timeout to GPU clock ticks. Set `depth` no higher than the build's `DEPTH`. A zero `block_count` selects the remainder of the namespace from `first_block`.
+
+A local link is ready on open, with `transport == musa::LinkTransport::Local` and `context == nullptr`. Use `link.device` in the same `IoBatch` array and call `submit_batches` and `finish_batches` on the same stream as for RoCE. Local requests use caller-owned 4 KiB GPU pages and `lkey = 0`, without NIC registration. Both read policies copy only pages confirmed by successful completions. Check per-request results and `device->state.fault` after synchronization.
+
+For 2 to 8 read-only queues on one controller, call `musa::open_local_links(options, links, count)` with an array of empty links. Each queue has its own batch and cursor. Serialize host operations on the controller. Retire graphs and call `musa::close_link` on every link, including after a failed open. The last close releases the controller before freeing its DMA allocations. If release cannot confirm DMA isolation, `kProcessExitRequired` is terminal; do not retry or reuse the SSD until its state is verified.
+
+The separate experimental `target_musa/` module reserves `local_qids` alongside DRAM-backed RoCE queues. Its [DMA-BUF interface](target_musa/local_uapi.h) is not the `musa-p2pio` takeover interface or the CUDA local target ABI.
 
 ## Ascend
 
