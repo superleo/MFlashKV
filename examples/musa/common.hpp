@@ -52,6 +52,7 @@ struct Session {
     io::IoBuffer buffer;
     musaStream_t stream = nullptr;
 
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
     void open_roce(char** argv) {
         const std::string dir = argv[1];
         io::ContextOptions options;
@@ -71,7 +72,10 @@ struct Session {
         if (std::getchar() == EOF)
             throw std::runtime_error("Missing target connection acknowledgement");
         check(io::activate_link(&link), "activate_link");
+        check(musaMalloc(&page, kBlockBytes));
+        check(io::register_buffer(context, page, kBlockBytes, &buffer), "register_buffer");
     }
+#endif
 
     void open(char** argv) {
         const auto block_id = number<uint64_t>(argv[5]);
@@ -81,12 +85,14 @@ struct Session {
             options.index = number<uint32_t>(argv[3]);
             options.ticks_per_us = number<uint32_t>(argv[4]);
             check(io::open_local_link(options, &link), "open_local_link");
+            check(musaMalloc(&page, kBlockBytes));
         } else {
+#ifdef MFLASHKV_MUSA_LOCAL_ONLY
+            throw std::runtime_error("Use --local with the local-only build");
+#else
             open_roce(argv);
+#endif
         }
-        check(musaMalloc(&page, kBlockBytes));
-        if (context)
-            check(io::register_buffer(context, page, kBlockBytes, &buffer), "register_buffer");
         check(musaMalloc(&device, sizeof(Input)));
         input.request = {block_id, page, buffer.view.lkey};
         input.count = 1;
@@ -111,7 +117,14 @@ struct Session {
     }
 
     int close(int exit_code) {
-        if (int rc = context ? io::close_context(&context) : io::close_link(&link)) {
+        int rc;
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
+        if (context)
+            rc = io::close_context(&context);
+        else
+#endif
+            rc = io::close_link(&link);
+        if (rc) {
             std::fprintf(stderr, "Closing MUSA resources: %s\n", std::strerror(-rc));
             return 1;
         }

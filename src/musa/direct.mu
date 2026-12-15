@@ -1,6 +1,7 @@
 #include "host_internal.hpp"
 #include "p2pio.hpp"
 #include <musa_runtime.h>
+#include <chrono>
 #include <cstdio>
 #include <fcntl.h>
 #include <new>
@@ -9,6 +10,38 @@
 #include <unistd.h>
 
 namespace mflashkv::musa::detail {
+static __global__ void spin(uint64_t ticks) {
+    const uint64_t start = clock64();
+    while (uint64_t(clock64()) - start < ticks) {
+    }
+}
+
+// The nominal clockRate need not match clock64(). Warm up first, then
+// take the least delayed sample to limit host scheduling overhead.
+int calibrate_clock(uint32_t& ticks_per_us) {
+    if (ticks_per_us)
+        return 0;
+    using Clock = std::chrono::steady_clock;
+    constexpr uint64_t ticks = 40000000;
+    spin<<<1, 1>>>(0);
+    if (musaGetLastError() != musaSuccess || musaStreamSynchronize(nullptr) != musaSuccess)
+        return -EIO;
+    uint64_t rate = 0;
+    for (int i = 0; i < 3; ++i) {
+        auto start = Clock::now();
+        spin<<<1, 1>>>(ticks);
+        if (musaGetLastError() != musaSuccess || musaStreamSynchronize(nullptr) != musaSuccess)
+            return -EIO;
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+        if (us > 0 && ticks / us > rate)
+            rate = ticks / us;
+    }
+    if (!rate)
+        return -EIO;
+    ticks_per_us = rate;
+    return 0;
+}
+
 inline constexpr unsigned kMaxQueues = 8;
 struct LocalController {
     int gpu, fd = -1;
@@ -118,43 +151,31 @@ static int setup_queue(IoLink& link, const LocalLinkOptions& o, unsigned i, bool
     DeviceLink d{};
     d.transport = LinkTransport::Local;
     d.read_only = read_only;
-    d.timeout_ticks = (o.timeout_ns * o.ticks_per_us + 999) / 1000;
+    d.timeout_ns = o.timeout_ns;
+    d.ticks_per_us = o.ticks_per_us;
     d.link_id = (uint64_t(o.index) << 32) | m.qid;
-    d.ssd_id = o.index;
-    d.qid = m.qid;
-    d.nsid = p.nsid;
-    d.lbas = 1;
-    d.depth = p.depth;
-    d.first = o.first_block;
-    d.blocks = o.block_count ? o.block_count : p.nsze - d.first;
-    d.head = v.head;
-    d.tail = v.tail;
-    d.phase = v.phase;
+    d.remote.nvme = {o.index,     p.nsid,        m.qid,
+                     kBlockBytes, p.nsze,        p.depth,
+                     p.depth,     o.first_block, o.block_count ? o.block_count : p.nsze - o.first_block};
+    d.state.nvme = {v.tail, v.head, v.phase, 0};
     const auto db = uintptr_t(c.doorbells) + kBlockBytes;
     const uint64_t stride = 4ull << p.dstrd;
-    d.sq = {m.va[0], 0, uint32_t(m.len[0])};
-    d.cq = {m.va[1], 0, uint32_t(m.len[1])};
-    d.data = {m.va[3], 0, uint32_t(m.len[3])};
-    d.sqdb = {db + 2 * d.qid * stride, 0, 4};
-    d.cqdb = {d.sqdb.addr + stride, 0, 4};
-    link.remote.nvme = {o.index, p.nsid, d.qid, kBlockBytes, p.nsze, p.depth, p.depth, d.first, d.blocks};
-    auto& memory = link.remote.memory;
-    memory = {d.sq, d.cq, d.data, d.sqdb, d.cqdb};
+    auto& memory = d.remote.memory;
+    memory.sq = {m.va[0], 0, uint32_t(m.len[0])};
+    memory.cq = {m.va[1], 0, uint32_t(m.len[1])};
+    memory.data = {m.va[3], 0, uint32_t(m.len[3])};
+    memory.sqdb = {db + 2 * m.qid * stride, 0, 4};
+    memory.cqdb = {memory.sqdb.addr + stride, 0, 4};
     memory.buffer_kind = MFLASHKV_BUFFER_HBM;
     for (unsigned j = 0; j < p.depth; ++j)
         memory.data_dma[j] = m.iova[3] + j * kBlockBytes;
-    if (musaMalloc(&r.local, sizeof(LocalStorage)) != musaSuccess ||
-        musaMalloc(&r.device, sizeof(d)) != musaSuccess)
+    if (musaMalloc(&r.device, sizeof(d)) != musaSuccess)
         return -ENOMEM;
-    d.local = r.local;
-    d.dma = r.local->dma;
-    if (musaMemset(r.local, 0, sizeof(LocalStorage)) != musaSuccess ||
-        musaMemcpy(r.local->dma, memory.data_dma, p.depth * sizeof(uint64_t), musaMemcpyHostToDevice) !=
-            musaSuccess ||
-        musaMemcpy(r.device, &d, sizeof(d), musaMemcpyHostToDevice) != musaSuccess ||
+    if (musaMemcpy(r.device, &d, sizeof(d), musaMemcpyHostToDevice) != musaSuccess ||
         musaStreamSynchronize(nullptr) != musaSuccess)
         return -EIO;
-    link.local.storage = r.local;
+    link.remote.nvme = d.remote.nvme;
+    link.remote.memory = memory;
     link.device = r.device;
     link.link_id = d.link_id;
     r.lifecycle = LinkLifecycle::Ready;
@@ -189,7 +210,36 @@ static int release(LocalController& c) {
     return 0;
 }
 
-int close_local_link(IoLink* link) {
+} // namespace mflashkv::musa::detail
+
+namespace mflashkv::musa {
+int query_link_state(const IoLink* link, LinkLifecycle* out) {
+    if (!link || !out)
+        return -EINVAL;
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
+    if (link->transport == LinkTransport::RoCE)
+        return detail::query_roce_link(link, out);
+#endif
+    if (link->transport == LinkTransport::Local && link->resources)
+        *out = link->resources->lifecycle;
+    else if (link->transport == LinkTransport::None && !link->context && !link->resources)
+        *out = LinkLifecycle::Empty;
+    else
+        return -EINVAL;
+    return 0;
+}
+
+int close_link(IoLink* link) {
+    if (!link)
+        return -EINVAL;
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
+    if (link->transport == LinkTransport::RoCE)
+        return detail::close_roce_link(link);
+#endif
+    if (link->transport == LinkTransport::None && !link->context && !link->resources)
+        return 0;
+    if (link->transport != LinkTransport::Local || !link->resources || !link->resources->controller)
+        return -EINVAL;
     auto& r = *link->resources;
     auto* c = r.controller;
     r.lifecycle = LinkLifecycle::Closing;
@@ -198,12 +248,8 @@ int close_local_link(IoLink* link) {
     if (r.device && musaFree(r.device) != musaSuccess)
         return -EIO;
     r.device = link->device = nullptr;
-    if (r.local && musaFree(r.local) != musaSuccess)
-        return -EIO;
-    r.local = nullptr;
-    link->local = {};
     if (c->refs == 1)
-        if (int rc = release(*c))
+        if (int rc = detail::release(*c))
             return rc;
     link->remote = {};
     link->resources = nullptr;
@@ -213,13 +259,12 @@ int close_local_link(IoLink* link) {
         delete c;
     return 0;
 }
-} // namespace mflashkv::musa::detail
 
-namespace mflashkv::musa {
-int open_local_links(const LocalLinkOptions& o, IoLink* links, uint32_t count) {
+int open_local_links(const LocalLinkOptions& options, IoLink* links, uint32_t count) {
+    auto o = options;
     if (!links || !count || count > detail::kMaxQueues || !o.index || !o.target_device || !*o.target_device ||
-        !o.qid || o.qid > 65536u - count || !valid_queue_depth(o.depth) || !o.ticks_per_us || !o.timeout_ns ||
-        o.timeout_ns > (UINT64_MAX - 999) / o.ticks_per_us || o.gpu < 0)
+        !o.qid || o.qid > 65536u - count || !valid_queue_depth(o.depth) || !o.timeout_ns ||
+        o.timeout_ns > INT64_MAX || o.gpu < 0)
         return -EINVAL;
     for (unsigned i = 0; i < count; ++i)
         if (links[i].resources || links[i].context || links[i].transport != LinkTransport::None)
@@ -231,6 +276,8 @@ int open_local_links(const LocalLinkOptions& o, IoLink* links, uint32_t count) {
         return -EIO;
     if (gpu.major != 3 || gpu.minor != 1)
         return -ENOTSUP;
+    if (int rc = detail::calibrate_clock(o.ticks_per_us))
+        return rc;
     auto* c = new (std::nothrow) detail::LocalController{};
     if (!c)
         return -ENOMEM;

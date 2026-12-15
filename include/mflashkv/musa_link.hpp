@@ -47,47 +47,61 @@ namespace detail {
 // Two control segments plus six payload segments fit in two 64-byte blocks.
 inline constexpr unsigned kMaxSge = 6;
 struct LinkResources;
-struct Queue {
+struct RdmaQueue {
     volatile uint32_t* sq;
     volatile uint8_t* cq;
     volatile uint32_t *send_db, *cq_db;
     volatile uint64_t* uar;
     uint32_t sq_size, cq_size, qpn;
-    // producer counts 64-byte blocks, consumer counts CQEs; pending blocks are
-    // posted and not yet reclaimed by a completion.
-    uint32_t producer, consumer, pending;
-    uint32_t signal; // NIC block of the WQE that requests the next completion
-    uint32_t bf_stride, bf_offset;
+    uint32_t bf_stride;
 };
 } // namespace detail
 struct alignas(4096) LocalStorage {
-    nvme::Command cmd[kQueueDepth];
-    nvme::Completion cqe[kQueueDepth];
-    uint32_t sq_tail, cq_head, scratch;
+    nvme::Command nvme_sq_staging[kQueueDepth];
+    nvme::Completion nvme_cq_snapshot[kQueueDepth];
+    uint32_t sq_doorbell_value, cq_doorbell_value, ordering_scratch;
     uint8_t seen[kQueueDepth];
     uint16_t pending_slots[kQueueDepth];
-    uint64_t dma[kQueueDepth];
+    detail::RdmaQueue connection;
+};
+struct LinkLocalDevice {
+    LocalStorage* storage = nullptr;
+    uint32_t lkey = 0;
+};
+struct LinkRemoteDevice {
+    RemoteNvme nvme{};
+    RemoteMemory memory{};
+    detail::RdmaQueue* connection = nullptr;
+};
+struct NvmeState {
+    uint32_t sq_tail = 0, cq_head = 0, cq_phase = 1;
+    uint16_t next_cid = 0;
+};
+struct NicState {
+    // Producer and pending count 64-byte blocks; consumer counts CQEs.
+    uint32_t producer = 0, consumer = 0, pending = 0;
+    uint32_t signal = 0, bf_offset = 0, polls = 0;
+};
+struct SubmitState {
+    uint32_t count = 0;
+    uint16_t base_cid = 0;
+    Operation op = Operation::Read;
+    uint64_t deadline_ns = 0;
 };
 struct LinkStateDevice {
+    NvmeState nvme{};
+    NicState nic{};
+    SubmitState submit{};
     uint32_t fault = 0;
 };
 struct DeviceLink : IoLinkDevice {
-    uint64_t link_id;
-    detail::Queue nic;
-    LocalStorage* local;
-    uint32_t key, qid, nsid, lbas, depth, ssd_id;
-    const uint64_t* dma;
-    mflashkv_region sq, cq, data, sqdb, cqdb;
-    uint64_t first, blocks;
-    uint32_t max_polls, polls;
-    uint32_t tail, head, phase, count;
-    uint16_t cid, base;
-    Operation op;
-    ReadPolicy policy;
+    uint64_t link_id = 0, timeout_ns = 0;
+    uint32_t ticks_per_us = 0, max_polls = 0;
+    LinkLocalDevice local{};
+    LinkRemoteDevice remote{};
     LinkStateDevice state{};
     LinkStatistics statistics{};
     LinkTransport transport = LinkTransport::RoCE;
-    uint64_t timeout_ticks = 0;
     bool read_only = false;
 };
 

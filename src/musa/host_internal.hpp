@@ -1,9 +1,14 @@
 #pragma once
 #include "mflashkv/musa.hpp"
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
 #include <infiniband/verbs.h>
+#endif
 
 namespace mflashkv::musa {
 namespace detail {
+int calibrate_clock(uint32_t& ticks_per_us);
+int close_roce_link(IoLink*);
+int query_roce_link(const IoLink*, LinkLifecycle*);
 struct Mapping {
     void* base{};
     void* device{};
@@ -14,6 +19,10 @@ struct Mapping {
 };
 struct LocalController;
 struct LinkResources {
+    DeviceLink* device{};
+    LinkLifecycle lifecycle = LinkLifecycle::Empty;
+    LocalController* controller{};
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
     IoContext* ctx{};
     LinkResources* next{};
     ibv_qp* qp{};
@@ -24,20 +33,18 @@ struct LinkResources {
     unsigned nmaps{};
     ibv_mr* mr{};
     LocalStorage* local{};
-    DeviceLink* device{};
-    LinkLifecycle lifecycle = LinkLifecycle::Empty;
     bool isolated{}, connected{};
     uint32_t peer_qpn{};
     ibv_gid peer_gid{};
-    LocalController* controller{};
+#endif
 };
-int close_local_link(IoLink*);
 struct BufferResources {
     BufferResources* next{};
     ibv_mr* mr{};
 };
 } // namespace detail
 
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
 struct IoContext {
     ContextOptions options{};
     ibv_context* nic{};
@@ -48,4 +55,5 @@ struct IoContext {
     uint64_t next_link_id = 1;
     bool closing{}, process_exit_required{};
 };
+#endif
 } // namespace mflashkv::musa

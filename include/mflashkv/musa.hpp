@@ -14,10 +14,12 @@ struct ContextOptions {
     int gpu = 0;
     const char* hca = nullptr;
     int gid_index = -1;
+    uint64_t timeout_ns = 5000000000ULL;
     uint32_t rd_atomic = 16; // target must use the same limit
     uint32_t port = 1;
     uint32_t path_mtu = 0; // bytes; zero uses the port's active MTU
     uint32_t traffic_class = 0;
+    uint32_t ticks_per_us = 0; // zero selects clock calibration during setup
 };
 struct LocalLinkOptions {
     int gpu = 0;
@@ -26,13 +28,13 @@ struct LocalLinkOptions {
     uint64_t first_block = 0, block_count = 0;
     uint64_t timeout_ns = 5000000000ULL;
     uint32_t depth = 256;
-    uint32_t ticks_per_us = 0; // measured clock64() rate on this GPU
+    uint32_t ticks_per_us = 0; // optional measured clock64() rate
 };
 struct LinkOptions {
     uint32_t ssd_id = 0;
     mflashkv_endpoint endpoint{};
     uint64_t first_block = 0, block_count = 0;
-    uint32_t max_polls = 10000000; // RNIC completion polls per wave
+    uint32_t max_polls = 0; // optional additional RNIC poll limit per wave
 };
 
 struct BufferView {

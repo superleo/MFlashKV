@@ -102,15 +102,19 @@ Graph capture is not exercised by the examples. Stop submissions before calling 
 
 ## MUSA
 
+Rebuild callers for the new `DeviceLink` layout. Both transports use `local`, `remote`, `state` and `statistics`. Update positional `ContextOptions` initializers: as on CUDA, `timeout_ns` now precedes `rd_atomic`.
+
+The per-wave `timeout_ns` in `ContextOptions` or `LocalLinkOptions` defaults to five seconds and includes the interval from SQ publication to finish. On `mp_31`, setup calibrates `clock64()` once per context or local queue group. Set `ticks_per_us` to a measured nonzero rate to skip calibration.
+
 ### RoCE
 
 `mflashkv::musa` follows the CUDA RoCE setup and cleanup sequence on `musaStream_t`. The caller supplies `IoLink` and `IoBuffer` descriptors and owns the payload memory. The context tracks queue pairs and registrations, including partial setup. Use `link.device` in each device-resident batch and `buffer.view` for the payload address and key.
 
-`LinkOptions::max_polls` bounds NIC completion polls per wave. `query_link_state` reports the host lifecycle. After stream synchronization, check `link.device->state.fault` separately: a later transport fault can stop the link without invalidating confirmed reads. Stop submissions and retire graphs before `close_context`; free payload memory only after cleanup succeeds.
+`LinkOptions::max_polls` optionally bounds NIC completion polls per wave. Zero (the default) leaves only the elapsed deadline. `query_link_state` reports the host lifecycle. After stream synchronization, check `link.device->state.fault` separately: a later transport fault can stop the link without invalidating confirmed reads. Stop submissions and retire graphs before `close_context`; free payload memory only after cleanup succeeds.
 
 ### Local NVMe
 
-Rebuild callers for the new link layout. Use `musa::open_local_link(options, &link)` for a [dedicated offline SSD](README.md#musa-direct-nvme). `LocalLinkOptions::index` identifies the allowlisted PCI SBDF, `qid` must match the driver's first queue, and `ticks_per_us` converts the polling timeout to GPU clock ticks. Set `depth` no higher than the build's `DEPTH`. A zero `block_count` selects the remainder of the namespace from `first_block`.
+Use `musa::open_local_link(options, &link)` for a [dedicated offline SSD](README.md#musa-direct-nvme). `LocalLinkOptions::index` identifies the allowlisted PCI SBDF and `qid` must match the driver's first queue. Set `depth` no higher than the build's `DEPTH`. A zero `block_count` selects the remainder of the namespace from `first_block`.
 
 A local link is ready on open, with `transport == musa::LinkTransport::Local` and `context == nullptr`. Use `link.device` in the same `IoBatch` array and call `submit_batches` and `finish_batches` on the same stream as for RoCE. Local requests use caller-owned 4 KiB GPU pages and `lkey = 0`, without NIC registration. Both read policies copy only pages confirmed by successful completions. Check per-request results and `device->state.fault` after synchronization.
 

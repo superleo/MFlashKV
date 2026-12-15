@@ -175,7 +175,7 @@ The [read](examples/musa/read.cc) and [write](examples/musa/write.cc) examples u
 
 Use only a dedicated offline SSD. The external SmartIO `musa-p2pio` module takes exclusive control of the controller, even for reads. The SSD must be detached from the Linux NVMe driver and must not be owned by either MFlashKV target. Use a module with an explicit `sbdf` allowlist and the [takeover ABI](src/musa/p2pio.hpp).
 
-Build as above. Supply the allowlisted PCI address as a **decimal** integer (`segment << 16 | bus << 8 | device << 3 | function`) and the measured `clock64()` ticks per microsecond for this GPU. These examples use QID 1 at depth 256 and do not require a peer exchange.
+Build as above, or run `make -j musa-local DEPTH=256` without verbs or mlx5 and use `build/musa-local/mp_31/d256/` instead. Supply the allowlisted PCI address as a **decimal** integer (`segment << 16 | bus << 8 | device << 3 | function`). Set `TICKS_PER_US=0` for automatic calibration or supply the measured `clock64()` ticks per microsecond. These examples use QID 1 at depth 256 and do not require a peer exchange.
 
 ```sh
 build/musa/mp_31/d256/read --local "$GPU" "$SBDF" "$TICKS_PER_US" "$BLOCK" output.bin
