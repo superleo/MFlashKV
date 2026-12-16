@@ -16,9 +16,68 @@ static __global__ void spin(uint64_t ticks) {
     }
 }
 
-// The nominal clockRate need not match clock64(). Warm up first, then
-// take the least delayed sample to limit host scheduling overhead.
-int calibrate_clock(uint32_t& ticks_per_us) {
+extern "C" __device__ unsigned clock_domain() asm("llvm.musa.get.gpu.number");
+struct ClockSample { uint64_t ticks; unsigned domain; };
+static __global__ void sample_domains(ClockSample* out) {
+    out[blockIdx.x] = {uint64_t(clock64()), clock_domain()};
+}
+
+// 主机时间窗包住全部 block 的采样，不假定同时调度。仅支持八域设备。
+static int collect_offsets(const ClockSample (&samples)[512], std::chrono::steady_clock::duration window,
+                           ClockOffsets& result, uint64_t timeout_ns) {
+    // 采样偏差上限为超时预算的 0.5%，且不超过 100 微秒。
+    if (window > std::chrono::microseconds(100) ||
+        window > std::chrono::nanoseconds(timeout_ns / 200))
+        return -EAGAIN;
+    ClockOffsets candidate{};
+    unsigned seen = 0;
+    uint64_t first = UINT64_MAX;
+    for (auto s : samples) {
+        if (s.domain >= 8)
+            return -ENOTSUP;
+        const unsigned bit = 1u << s.domain;
+        auto& tick = candidate.ticks[s.domain];
+        if (!(seen & bit) || s.ticks < tick)
+            tick = s.ticks;
+        seen |= bit;
+        if (s.ticks < first)
+            first = s.ticks;
+    }
+    if (seen != 0xff)
+        return -EAGAIN;
+    for (auto& tick : candidate.ticks)
+        tick -= first;
+    result = candidate;
+    return 0;
+}
+
+static int measure_offsets(ClockOffsets& offsets, uint64_t timeout_ns) {
+    using Clock = std::chrono::steady_clock;
+    ClockSample samples[512], *device = nullptr;
+    if (musaMalloc(reinterpret_cast<void**>(&device), sizeof samples) != musaSuccess)
+        return -ENOMEM;
+    int rc = -EAGAIN;
+    for (int i = 0; i < 8 && rc == -EAGAIN; ++i) {
+        const auto start = Clock::now();
+        sample_domains<<<512, 1>>>(device);
+        if (musaGetLastError() != musaSuccess || musaStreamSynchronize(nullptr) != musaSuccess) {
+            rc = -EIO;
+            break;
+        }
+        const auto window = Clock::now() - start;
+        if (musaMemcpy(samples, device, sizeof samples, musaMemcpyDeviceToHost) != musaSuccess) {
+            rc = -EIO;
+            break;
+        }
+        rc = collect_offsets(samples, window, offsets, timeout_ns);
+    }
+    return musaFree(device) == musaSuccess ? rc : -EIO;
+}
+
+// 标称频率不一定等于 clock64 的速率。
+int calibrate_clock(uint32_t& ticks_per_us, ClockOffsets& offsets, uint64_t timeout_ns) {
+    if (int rc = measure_offsets(offsets, timeout_ns))
+        return rc;
     if (ticks_per_us)
         return 0;
     using Clock = std::chrono::steady_clock;
@@ -44,6 +103,7 @@ int calibrate_clock(uint32_t& ticks_per_us) {
 
 inline constexpr unsigned kMaxQueues = 8;
 struct LocalController {
+    ClockOffsets offsets{};
     int gpu, fd = -1;
     Prepare prep{};
     void *bar{}, *doorbells{};
@@ -152,6 +212,7 @@ static int setup_queue(IoLink& link, const LocalLinkOptions& o, unsigned i, bool
     d.transport = LinkTransport::Local;
     d.read_only = read_only;
     d.timeout_ns = o.timeout_ns;
+    d.offsets = c.offsets;
     d.ticks_per_us = o.ticks_per_us;
     d.link_id = (uint64_t(o.index) << 32) | m.qid;
     d.remote.nvme = {o.index,     p.nsid,        m.qid,
@@ -276,11 +337,13 @@ int open_local_links(const LocalLinkOptions& options, IoLink* links, uint32_t co
         return -EIO;
     if (gpu.major != 3 || gpu.minor != 1)
         return -ENOTSUP;
-    if (int rc = detail::calibrate_clock(o.ticks_per_us))
+    ClockOffsets offsets{};
+    if (int rc = detail::calibrate_clock(o.ticks_per_us, offsets, o.timeout_ns))
         return rc;
     auto* c = new (std::nothrow) detail::LocalController{};
     if (!c)
         return -ENOMEM;
+    c->offsets = offsets;
     c->gpu = o.gpu;
     c->refs = count;
     for (unsigned i = 0; i < count; ++i) {

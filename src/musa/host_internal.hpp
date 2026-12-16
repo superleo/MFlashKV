@@ -6,7 +6,7 @@
 
 namespace mflashkv::musa {
 namespace detail {
-int calibrate_clock(uint32_t& ticks_per_us);
+int calibrate_clock(uint32_t& ticks_per_us, ClockOffsets& offsets, uint64_t timeout_ns);
 int close_roce_link(IoLink*);
 int query_roce_link(const IoLink*, LinkLifecycle*);
 struct Mapping {
@@ -47,6 +47,7 @@ struct BufferResources {
 #ifndef MFLASHKV_MUSA_LOCAL_ONLY
 struct IoContext {
     ContextOptions options{};
+    ClockOffsets offsets{};
     ibv_context* nic{};
     ibv_pd* pd{};
     detail::LinkResources* links{};

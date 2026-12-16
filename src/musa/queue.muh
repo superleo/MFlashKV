@@ -6,7 +6,10 @@ namespace mflashkv::musa::detail {
 enum class WaveResult { Success, NvmeError, TransportError };
 
 __device__ inline bool expired(const DeviceLink* q, const SubmitState& wave) {
-    return int64_t(now_ns(q->ticks_per_us) - wave.deadline_ns) >= 0;
+    uint64_t now;
+    if (!try_now_ns(q->ticks_per_us, q->offsets.ticks, now))
+        return true;
+    return int64_t(now - wave.deadline_ns) >= 0;
 }
 __device__ inline nvme::Command block_command(const DeviceLink* q, Operation op, uint32_t slot,
                                               uint64_t block) {

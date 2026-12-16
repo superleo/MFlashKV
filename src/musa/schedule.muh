@@ -24,6 +24,13 @@ __device__ inline bool submit_wave(DeviceLink* q, const Lanes& l, Operation op, 
         bad |= items[i].block_id >= nv.block_count || (local && (!items[i].address || items[i].lkey));
     if (any(l, bad))
         return false;
+    // Reject the whole wave before ringing either transport's doorbell.
+    uint64_t now = 0;
+    const bool clock_failed = !l.rank && !try_now_ns(q->ticks_per_us, q->offsets.ticks, now);
+    if (bcast(l, clock_failed)) {
+        fail(q, l, results, n);
+        return false;
+    }
     auto& state = q->state.nvme;
     const auto tail = nvme::ring_advance(state.sq_tail, n, nv.depth);
     if (local) {
@@ -43,7 +50,7 @@ __device__ inline bool submit_wave(DeviceLink* q, const Lanes& l, Operation op, 
         state.next_cid = nvme::advance_cid(cid, n);
         state.sq_tail = tail;
         q->state.nic.polls = q->max_polls;
-        q->state.submit = {n, cid, op, now_ns(q->ticks_per_us) + q->timeout_ns};
+        q->state.submit = {n, cid, op, now + q->timeout_ns};
         q->statistics.nvme_submitted += n;
         ++q->statistics.sq_doorbells;
         ++q->statistics.batches;

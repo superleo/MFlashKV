@@ -37,8 +37,13 @@ __device__ inline uint64_t bcast(const Lanes& l, uint64_t value) {
     sync();
     return result;
 }
-__device__ inline uint64_t now_ns(uint32_t ticks_per_us) {
-    const uint64_t ticks = clock64();
-    return ticks / ticks_per_us * 1000 + ticks % ticks_per_us * 1000 / ticks_per_us;
+extern "C" __device__ unsigned clock_domain() asm("llvm.musa.get.gpu.number");
+__device__ inline bool try_now_ns(uint32_t ticks_per_us, const uint64_t* offsets, uint64_t& now) {
+    const unsigned domain = clock_domain();
+    if (domain >= 8 || !ticks_per_us)
+        return false;
+    const uint64_t ticks = clock64() - offsets[domain];
+    now = ticks / ticks_per_us * 1000 + ticks % ticks_per_us * 1000 / ticks_per_us;
+    return true;
 }
 } // namespace mflashkv::musa::detail

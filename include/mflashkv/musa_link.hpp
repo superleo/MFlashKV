@@ -94,7 +94,11 @@ struct LinkStateDevice {
     SubmitState submit{};
     uint32_t fault = 0;
 };
+struct ClockOffsets {
+    uint64_t ticks[8]{};
+};
 struct DeviceLink : IoLinkDevice {
+    ClockOffsets offsets{};
     uint64_t link_id = 0, timeout_ns = 0;
     uint32_t ticks_per_us = 0, max_polls = 0;
     LinkLocalDevice local{};

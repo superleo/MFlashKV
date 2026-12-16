@@ -146,7 +146,7 @@ int create_context(const ContextOptions& o, IoContext** out) {
     c->options = o;
     c->options.hca = nullptr;
     *out = c; // owns partial setup too
-    if (int rc = calibrate_clock(c->options.ticks_per_us))
+    if (int rc = calibrate_clock(c->options.ticks_per_us, c->offsets, o.timeout_ns))
         return rc;
     auto** list = ibv_get_device_list(nullptr);
     if (!list)
@@ -251,6 +251,7 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink* link, mflashkv_endp
         const auto& opt = c->options;
         d.timeout_ns = opt.timeout_ns;
         d.ticks_per_us = opt.ticks_per_us;
+        d.offsets = c->offsets;
         ibv_port_attr port{};
         ibv_gid gid{};
         require(!ibv_query_port(c->nic, opt.port, &port) && port.state == IBV_PORT_ACTIVE &&
